@@ -24,7 +24,11 @@ class LiveDocumentView extends StatefulWidget {
     this.onParagraphTap,
     this.fontSize = 17,
     this.footer,
+    this.musicLabel = 'Music',
   });
+
+  /// "Music" in the shown language (for the fixed music markers).
+  final String musicLabel;
 
   /// Shown after the last output (the mic state banner).
   final Widget? footer;
@@ -168,6 +172,27 @@ class _LiveDocumentViewState extends State<LiveDocumentView> {
             spokenKeyUsed = true;
           }
           return para;
+        case 'music':
+          // A music period that is over, like KIT's fixed "Music m:ss" marker.
+          final fg = dark ? const Color(0xFFC4B5FD) : const Color(0xFF6D28D9);
+          return Align(
+            alignment: Alignment.centerLeft,
+            child: Container(
+              margin: const EdgeInsets.only(top: 4, bottom: 10),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              decoration: BoxDecoration(
+                color: dark ? const Color(0x337C3AED) : const Color(0xFFEDE9FE),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: dark ? const Color(0x667C3AED) : const Color(0xFFDDD6FE)),
+              ),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Icon(Icons.music_note, size: 16, color: fg),
+                const SizedBox(width: 8),
+                Text('${widget.musicLabel}  ${b.text}',
+                    style: TextStyle(color: fg, fontWeight: FontWeight.w600, fontSize: 14)),
+              ]),
+            ),
+          );
         default: // summary / notes / postedited
           final label = switch (b.kind) {
             'notes' => 'Notes',

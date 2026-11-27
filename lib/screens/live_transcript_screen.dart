@@ -62,7 +62,16 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
   }
 
   /// Mic state of the speaker (muted / silence / music / no audio yet).
-  final AudioState _audioState = AudioState();
+  late final AudioState _audioState = AudioState(onMusicMarker: _addMusicMarker);
+
+  /// A music period of 10 s or more is over: "Music m:ss" stays in the text
+  /// where the music was (at the audio time of the last ♪, else after the
+  /// newest text).
+  void _addMusicMarker(MusicMarker m) {
+    final at = m.audioTime ?? _doc.lastTextEnd ?? 0;
+    _doc.addMusicMarker(at, formatBannerTime(m.duration));
+    if (mounted) setState(() {});
+  }
   Timer? _bannerTimer;
   AudioBannerKind? _lastBannerKind;
 
@@ -252,6 +261,7 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
     // The banner's running time ("Silence 1:23") ticks every second.
     _bannerTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
+      _audioState.tick(); // a music hold that ran out becomes a marker
       final kind = _audioState.banner?.kind;
       if (kind == null && _lastBannerKind == null) return;
       final appeared = kind != null && _lastBannerKind == null;
@@ -1032,8 +1042,8 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
           ? (const Color(0x33EF5350), const Color(0xFFFF8A80), Icons.hourglass_bottom)
           : (const Color(0xFFFEE2E2), const Color(0xFFB91C1C), Icons.hourglass_bottom),
       AudioBannerKind.music => dark
-          ? (const Color(0x337E57C2), const Color(0xFFD1C4E9), Icons.music_note)
-          : (const Color(0xFFEDE7F6), const Color(0xFF5B2C83), Icons.music_note),
+          ? (const Color(0x337C3AED), const Color(0xFFC4B5FD), Icons.music_note)
+          : (const Color(0xFFEDE9FE), const Color(0xFF6D28D9), Icons.music_note),
       AudioBannerKind.noAudio => dark
           ? (const Color(0x33B0BEC5), const Color(0xFFCFD8DC), Icons.mic_off)
           : (const Color(0xFFF1F5F9), const Color(0xFF475569), Icons.mic_off),
@@ -1575,6 +1585,11 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
     if (json.containsKey('refined_sentence_cluster')) return;
 
     String transcriptText = (json['text'] ?? json['seq'] ?? '').toString().trim();
+    // Music: the ASR sends "♪" as text. Like KIT's page, it is shown as the
+    // Music banner instead – a ♪-only message is dropped, mixed text loses
+    // the symbols.
+    if (isMusicOnlyText(transcriptText) && (json['action'] ?? 'add') == 'add') return;
+    transcriptText = withoutMusicSymbols(transcriptText);
     transcriptText = _cleanTranscript(transcriptText);
     // Same rules as KIT's own page:
     //  • stable text is identified by start + end; "action" can be "add"
@@ -1911,6 +1926,7 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
                       onParagraphTap: _partsFor(docLanguage).isEmpty ? null : _onParagraphTap,
                       fontSize: _fontSize,
                       footer: _buildAudioBanner(docLanguage),
+                      musicLabel: bannerLabel(AudioBannerKind.music, docLanguage),
                     )
                   : filteredKeys.isEmpty
                   ? Center(

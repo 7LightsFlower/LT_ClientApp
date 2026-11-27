@@ -118,6 +118,7 @@ class LiveDocument {
 
   void clear() {
     _items.clear();
+    _music.clear();
     _shown.clear();
     _shownRank.clear();
     _spokenStream.clear();
@@ -215,6 +216,28 @@ class LiveDocument {
     _shownRank[language] = rank;
   }
 
+  // ── Music markers ("Music 1:23" where a music period was) ──
+  final List<LiveItem> _music = [];
+
+  /// Adds a finished music period at audio time [start] to every language.
+  void addMusicMarker(double start, String duration) {
+    _music.add(LiveItem(start: start, kind: 'music', text: duration, order: _order++));
+    revision++;
+  }
+
+  /// End of the newest text segment (audio time), or null.
+  double? get lastTextEnd {
+    double? last;
+    for (final lane in _items.values) {
+      for (final it in lane.values) {
+        if (it.kind != 'text') continue;
+        final e = (it.end != null && it.end! > it.start) ? it.end! : it.start;
+        if (last == null || e > last) last = e;
+      }
+    }
+    return last;
+  }
+
   /// Length of the talk so far, or null if unknown.
   Duration? get duration {
     if (_firstStart == null || _lastEnd == null) return null;
@@ -233,6 +256,7 @@ class LiveDocument {
     final items = lane.values
         .where((it) => it.kind != 'text' || shown == null || it.sender == null || it.sender == shown)
         .toList()
+      ..addAll(_music)
       ..sort((a, b) {
         // Like KIT's page: text still being recognised is always the tail.
         if (a.unstable != b.unstable) return a.unstable ? 1 : -1;
@@ -306,6 +330,12 @@ class LiveDocument {
       if (kind == 'heading') {
         flush();
         blocks.add(DocBlock('heading', text));
+        continue;
+      }
+      if (kind == 'music') {
+        // Its own line, like KIT's page: the text after it starts anew.
+        flush();
+        blocks.add(DocBlock('music', text));
         continue;
       }
       if (kind != 'text') {

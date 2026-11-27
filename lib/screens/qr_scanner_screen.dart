@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import '../session_id_parser.dart';
 import 'package:flutter/foundation.dart' show kIsWeb, defaultTargetPlatform;
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -62,6 +63,8 @@ class _QRScannerScreenState extends State<QRScannerScreen> {
 
   Future<String> _resolveUrl(String input) async {
     input = input.trim();
+    // <server>/open/<name> (new QR codes) → <server>/webapi/shorten/<name>
+    input = normalizeSessionLink(input);
 
     if (input.startsWith('ws://') || input.startsWith('wss://')) {
       return input;
@@ -72,17 +75,21 @@ class _QRScannerScreenState extends State<QRScannerScreen> {
     }
 
     final response = await http.get(Uri.parse(input));
+    // Any KIT server works (lt2srv, lt2srv-backup, lt2srv-sakti.isl…): the
+    // session id is read from the page, whatever the server is called.
+    if (response.body.contains('Shortened route not found')) {
+      throw Exception('This link name is not known on the server (yet). '
+          'Check the spelling, or wait until the session has started.');
+    }
     if (response.statusCode != 200) {
       throw Exception('Server returned HTTP ${response.statusCode}');
     }
 
     final body = response.body;
-    final sessionIdRegex = RegExp(r'window\.sessionId\s*=\s*"([^"]+)"');
-    final match = sessionIdRegex.firstMatch(body);
-    if (match == null) {
-      throw Exception('Could not find window.sessionId in the page.');
+    final sessionId = findSessionId(body);
+    if (sessionId == null) {
+      throw Exception('Could not find a valid session. The session may have expired.');
     }
-    final sessionId = match.group(1)!;
     developer.log('Extracted session ID: $sessionId');
 
     final uri = Uri.parse(input);
@@ -153,8 +160,13 @@ class _QRScannerScreenState extends State<QRScannerScreen> {
       if (mounted) {
         Navigator.pop(context); // close loading dialog
         final ended = e.toString().contains('already ended');
+        final unknown = e.toString().contains('not known on the server');
         _rejected[rawInput.trim()] = DateTime.now();
-        _showScanMessage(ended ? 'This session has already ended' : 'Invalid link in the QR code');
+        _showScanMessage(ended
+            ? 'This session has already ended'
+            : unknown
+                ? 'This session name is not known on the server (yet)'
+                : 'Invalid link in the QR code');
         setState(() => _isProcessing = false);
       }
       return;
@@ -309,8 +321,10 @@ class _QRScannerScreenState extends State<QRScannerScreen> {
 
   Future<void> _onScanComplete(BarcodeCapture capture) async {
     if (_isProcessing || capture.barcodes.isEmpty) return;
-    final value = capture.barcodes.first.rawValue?.trim();
-    if (value == null || value.isEmpty) return;
+    final scanned = capture.barcodes.first.rawValue?.trim();
+    if (scanned == null || scanned.isEmpty) return;
+    // New QR codes: <server>/open/<name> → <server>/webapi/shorten/<name>
+    final value = normalizeSessionLink(scanned);
 
     // The same wrong code again (still in front of the camera): stay quiet.
     final now = DateTime.now();

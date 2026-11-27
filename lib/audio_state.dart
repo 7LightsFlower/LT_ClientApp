@@ -1,22 +1,29 @@
 // audio_state.dart
 //
-// What the speaker's microphone is doing – the same banner KIT's session
-// page shows after the last output: "No audio yet", "Muted", "Silence",
-// each with a running time. On top of KIT's page, music gets its own banner
-// ("♪ Music") instead of counting as speech.
+// The speaker's audio state, shown like KIT's session page (session.html,
+// "AUDIO STATE BANNER") – same rules, same timings, same words:
 //
-// The state comes from the ASR stream (asr:…):
-//   controll START        → session started ("No audio yet" counts from here)
-//   controll START_AUDIO  → audio flows (first start or after unmuting)
-//   controll PAUSE        → mic muted
-//   controll END          → session over (no banner)
-//   signal speech_segment_start / _end → someone speaks / stopped
-//   signal music_segment_start  / _end → music plays / stopped
+//   "No audio yet m:ss"  until the first START_AUDIO (time since session start)
+//   "Muted m:ss"         while the mic is muted (time since muting)
+//   "Music m:ss"         while music plays and nobody speaks (time since the
+//                        music started), and for 10 s after a
+//                        music_segment_end – the detector sometimes ends a
+//                        segment and restarts it a few seconds later, which
+//                        continues the same Music timer. The ♪ the ASR sends
+//                        as text for music is not shown.
+//                        When the music period is over (hold expired, speech,
+//                        mute or END) a fixed "Music m:ss" marker with the
+//                        final duration stays in the text where the music
+//                        was (only for music of 10 s or more).
+//   "Silence m:ss"       once nobody has spoken for 3 s, counted from the last
+//                        speech/music_segment_end / START_AUDIO
+//   nothing              while someone speaks, and after the session ended
 //
-// Joining in the middle of a state works because the ASR's history
-// (get_previous_messages) contains all of these: replaying it with the
-// server's arrival times (time_arrive_mediator) gives the state and when it
-// began – e.g. "Muted 12:31" for a mic muted before the app was opened.
+// Built from the ASR stream (asr:…): controll START / START_AUDIO / PAUSE /
+// END and signal speech_/music_segment_start/_end. Joining in the middle of
+// a state works because the ASR history (get_previous_messages) holds all of
+// these; replayed with the server arrival times (time_arrive_mediator) it
+// gives the state and when it began.
 
 enum AudioBannerKind { noAudio, muted, silence, music }
 
@@ -28,24 +35,54 @@ class AudioBanner {
   final DateTime since;
 }
 
-class AudioState {
-  /// Silence is shown only after this long (short pauses between sentences
-  /// are not silence).
-  static const silenceShowAfter = Duration(seconds: 3);
+/// A music period that is over: stays in the text as "Music m:ss".
+class MusicMarker {
+  const MusicMarker(this.audioTime, this.duration);
 
-  final Map<String, bool> _inSpeech = {};
-  final Map<String, bool> _inMusic = {};
+  /// Audio time (seconds, like the transcript's start/end) where the music
+  /// ended – from the ♪ texts; null if none came.
+  final double? audioTime;
+  final Duration duration;
+}
+
+/// True for text that is only music symbols ("♪", "♪ ♪").
+bool isMusicOnlyText(String text) {
+  final plain = text.replaceAll(RegExp(r'<[^>]*>'), '');
+  return RegExp('[♪♫]').hasMatch(plain) && plain.replaceAll(RegExp('[♪♫]'), '').trim().isEmpty;
+}
+
+/// Text without music symbols (they are shown as the Music banner instead).
+String withoutMusicSymbols(String text) => text.replaceAll(RegExp('[♪♫]'), '');
+
+class AudioState {
+  AudioState({this.onMusicMarker});
+
+  static const silenceShowAfter = Duration(seconds: 3);
+  static const musicHoldAfterEnd = Duration(seconds: 10);
+
+  /// Music periods shorter than this leave no marker (often false detections).
+  static const musicMarkerMin = Duration(seconds: 10);
+
+  /// Called when a music period of [musicMarkerMin] or more is over.
+  final void Function(MusicMarker marker)? onMusicMarker;
+
+  // Per ASR sender: an ASR behind speaker diarization re-sends the signals of
+  // the ASR in front of it, and the two streams are not ordered.
+  final Map<String, bool> _inSpeech = {}; // speech or music segment
+  final Map<String, bool> _inMusic = {}; // subset: music segment
   final Map<String, bool> _muted = {};
   bool _started = false;
   bool _ended = false;
   DateTime? _silenceSince;
+  DateTime? _sessionStarted;
   DateTime? _mutedSince;
   DateTime? _musicSince;
-  DateTime? _sessionStarted;
+  DateTime? _musicEnded;
+  double? _musicAudioEnd;
   final DateTime _created = DateTime.now();
 
-  /// Server time (seconds) of the newest message applied. History arrives
-  /// later than the live stream; older history must not undo newer state.
+  /// Server time (seconds) of the newest message applied: older history must
+  /// not roll the state back.
   double _lastServerTime = 0;
 
   static bool _any(Map<String, bool> m) => m.values.any((v) => v);
@@ -54,35 +91,48 @@ class AudioState {
     _inSpeech.clear();
     _inMusic.clear();
     _muted.clear();
-    _started = false;
-    _ended = false;
-    _silenceSince = _mutedSince = _musicSince = _sessionStarted = null;
+    _started = _ended = false;
+    _silenceSince = _sessionStarted = _mutedSince = _musicSince = _musicEnded = null;
+    _musicAudioEnd = null;
     _lastServerTime = 0;
   }
 
+  bool _musicHeld(DateTime now) =>
+      _musicEnded != null && _musicSince != null && now.difference(_musicEnded!) < musicHoldAfterEnd;
+
+  void _finalizeMusic(DateTime end) {
+    final since = _musicSince;
+    if (since != null) {
+      final d = end.difference(since);
+      if (d >= musicMarkerMin) onMusicMarker?.call(MusicMarker(_musicAudioEnd, d));
+    }
+    _musicSince = _musicEnded = null;
+    _musicAudioEnd = null;
+  }
+
   /// Applies one message (live or from history). Returns true if it was an
-  /// audio-state message.
+  /// audio-state message (controls, signals, or music-only ASR text).
   bool apply(Map<String, dynamic> m, {bool fromHistory = false}) {
     final sender = m['sender'];
     if (sender is! String || !sender.startsWith('asr')) return false;
+
+    final seq = m['seq'];
+    if (m['unstable'] == false && seq is String && isMusicOnlyText(seq)) {
+      final end = double.tryParse('${m['end']}');
+      if (end != null && (_musicAudioEnd == null || end > _musicAudioEnd!)) _musicAudioEnd = end;
+      return true;
+    }
+
     final signal = m['signal'];
-    final control = m['controll'] ?? m['control'];
-    final speechStart = signal == 'speech_segment_start';
-    final musicStart = signal == 'music_segment_start';
-    final isSignal = speechStart ||
-        musicStart ||
-        signal == 'speech_segment_end' ||
-        signal == 'music_segment_end';
-    if (!isSignal &&
-        control != 'START' &&
-        control != 'PAUSE' &&
-        control != 'START_AUDIO' &&
-        control != 'END') {
+    final control = m['controll'];
+    final isSegmentStart = signal == 'speech_segment_start' || signal == 'music_segment_start';
+    final isSignal = isSegmentStart || signal == 'speech_segment_end' || signal == 'music_segment_end';
+    if (!isSignal && control != 'START' && control != 'PAUSE' && control != 'START_AUDIO' && control != 'END') {
       return false;
     }
 
     final t = m['time_arrive_mediator'];
-    final serverTime = t is num ? t.toDouble() : double.tryParse('$t');
+    final serverTime = t is num ? t.toDouble() : null;
     var now = DateTime.now();
     if (fromHistory) {
       if (serverTime == null || serverTime < _lastServerTime) return true;
@@ -97,8 +147,8 @@ class AudioState {
       _sessionStarted = now;
     } else if (control == 'END') {
       _inSpeech.clear();
-      _inMusic.clear();
       _muted.clear();
+      _inMusic.clear();
       _ended = true;
       _silenceSince = null;
     } else if (control == 'PAUSE') {
@@ -110,22 +160,21 @@ class AudioState {
       _inMusic[sender] = false;
       _silenceSince = null; // the silence after unmuting counts afresh
     } else {
-      // START_AUDIO or a voice/music signal: audio from this sender flows.
+      // START_AUDIO or a VAD signal: audio from this sender flows.
       _started = true;
       _ended = false;
       _muted[sender] = false;
-      if (speechStart || musicStart) {
-        if (speechStart) _inSpeech[sender] = true;
-        if (musicStart) _inMusic[sender] = true;
+      _inMusic[sender] = signal == 'music_segment_start';
+      if (isSegmentStart) {
+        _inSpeech[sender] = true;
         _silenceSince = null;
       } else {
-        if (signal == 'speech_segment_end') _inSpeech[sender] = false;
-        if (signal == 'music_segment_end') _inMusic[sender] = false;
-        if (_any(_inSpeech) || _any(_inMusic)) {
+        _inSpeech[sender] = false;
+        if (_any(_inSpeech)) {
           _silenceSince = null;
         } else if (isSignal || _silenceSince == null) {
-          // A segment end starts a silence; START_AUDIO only if none is
-          // running (speaker diarization repeats START_AUDIO).
+          // a segment end starts a new silence; START_AUDIO only when none
+          // is running (the second START_AUDIO via diarization keeps it)
           _silenceSince = now;
         }
       }
@@ -133,22 +182,46 @@ class AudioState {
     final isMuted = _any(_muted);
     if (isMuted && !wasMuted) _mutedSince = now; // a 2nd PAUSE keeps the start
     if (!isMuted) _mutedSince = null;
+
     final hasMusic = _any(_inMusic);
-    if (hasMusic && !hadMusic) _musicSince = now;
-    if (!hasMusic) _musicSince = null;
+    final speechStarted = signal == 'speech_segment_start';
+    if (control == 'END' || control == 'PAUSE' || speechStarted) {
+      // speech or muting ends the music right away, without a hold
+      if (!hasMusic && _musicSince != null) _finalizeMusic(_musicEnded ?? now);
+    } else if (hasMusic && !hadMusic) {
+      // Music restarting within the hold continues the running timer.
+      if (!_musicHeld(now)) {
+        if (_musicEnded != null) _finalizeMusic(_musicEnded!); // previous period is over
+        _musicSince = now;
+      }
+      _musicEnded = null;
+    } else if (!hasMusic && hadMusic) {
+      _musicEnded = now; // keep _musicSince for a possible restart
+    }
+    tick(now);
     return true;
   }
 
-  /// What to show right now, or null for nothing (someone speaks, or the
-  /// session is over).
+  /// Call every second: ends a music period whose hold ran out.
+  void tick([DateTime? at]) {
+    final now = at ?? DateTime.now();
+    if (_musicEnded != null && !_any(_inMusic) && !_musicHeld(now)) _finalizeMusic(_musicEnded!);
+  }
+
+  /// What to show right now, or null for nothing.
   AudioBanner? get banner {
+    final now = DateTime.now();
     if (_ended) return null;
     if (!_started) return AudioBanner(AudioBannerKind.noAudio, _sessionStarted ?? _created);
-    if (_any(_muted)) return AudioBanner(AudioBannerKind.muted, _mutedSince ?? DateTime.now());
-    if (_any(_inSpeech)) return null;
-    if (_any(_inMusic)) return AudioBanner(AudioBannerKind.music, _musicSince ?? DateTime.now());
+    if (_any(_muted)) return AudioBanner(AudioBannerKind.muted, _mutedSince ?? now);
+    if (_any(_inMusic) || _musicHeld(now)) {
+      // Someone speaking (another sender in a speech segment) hides it.
+      final speaking = _inSpeech.entries.any((e) => e.value && _inMusic[e.key] != true);
+      if (speaking) return null;
+      return AudioBanner(AudioBannerKind.music, _musicSince ?? now);
+    }
     final s = _silenceSince;
-    if (s == null || DateTime.now().difference(s) < silenceShowAfter) return null;
+    if (s == null || now.difference(s) < silenceShowAfter) return null;
     return AudioBanner(AudioBannerKind.silence, s);
   }
 }
@@ -161,15 +234,14 @@ String formatBannerTime(Duration d) {
   return h > 0 ? '$h:${m.toString().padLeft(2, '0')}:$ss' : '$m:$ss';
 }
 
-/// The banner's word in the window's language: KIT's own words for
-/// silence / muted / no audio yet, plus one for music.
+/// The banner's word in the window's language (KIT's own words).
 String bannerLabel(AudioBannerKind kind, String? language) {
   final words = _wordsFor(language);
   return switch (kind) {
     AudioBannerKind.silence => words[0],
     AudioBannerKind.muted => words[1],
     AudioBannerKind.noAudio => words[2],
-    AudioBannerKind.music => words[3],
+    AudioBannerKind.music => words.length > 3 ? words[3] : 'Music',
   };
 }
 
@@ -182,7 +254,7 @@ List<String> _wordsFor(String? language) {
   return _bannerWords[first] ?? _bannerWords['English']!;
 }
 
-// [Silence, Muted, No audio yet] from KIT's page, plus Music.
+// [Silence, Muted, No audio yet, Music] – copied from KIT's session page.
 const Map<String, List<String>> _bannerWords = {
   'English': ['Silence', 'Muted', 'No audio yet', 'Music'],
   'German': ['Stille', 'Stummgeschaltet', 'Noch kein Audio', 'Musik'],
@@ -218,7 +290,7 @@ const Map<String, List<String>> _bannerWords = {
   'Icelandic': ['Þögn', 'Slökkt á hljóði', 'Ekkert hljóð enn', 'Tónlist'],
   'Irish': ['Ciúnas', 'Balbhaithe', 'Gan fuaim fós', 'Ceol'],
   'Welsh': ['Distawrwydd', "Wedi'i dawelu", 'Dim sain eto', 'Cerddoriaeth'],
-  'Catalan': ['Silenci', 'Silenciat', 'Encara no hi ha àudio', 'Música'],
+  'Catalan': ['Silenci', 'Silenciat', "Encara no hi ha àudio", 'Música'],
   'Basque': ['Isiltasuna', 'Mututua', 'Oraindik ez dago audiorik', 'Musika'],
   'Galician': ['Silencio', 'Silenciado', 'Aínda non hai audio', 'Música'],
   'Albanian': ['Heshtje', 'I heshtur', 'Ende pa audio', 'Muzikë'],

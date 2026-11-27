@@ -38,6 +38,7 @@ const Map<String, String> _labels = {
   'summary': 'Summary',
   'notes': 'Notes',
   'postedited': 'Post-edited',
+  'music': '♪ Music',
 };
 
 /// "German.docx"; "Transcript.docx" for the original.

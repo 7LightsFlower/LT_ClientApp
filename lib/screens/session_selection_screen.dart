@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import '../session_id_parser.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:http/http.dart' as http;
@@ -231,6 +232,8 @@ class _SessionSelectionScreenState extends State<SessionSelectionScreen>
   // ---------- URL resolution (returns both resolved URL and sessionId) ----------
   Future<({String resolvedUrl, String sessionId})> _resolveUrl(String input) async {
     input = input.trim();
+    // <server>/open/<name> (new QR codes) → <server>/webapi/shorten/<name>
+    input = normalizeSessionLink(input);
 
     if (input.startsWith('ws://') || input.startsWith('wss://')) {
       final uri = Uri.parse(input);
@@ -246,6 +249,12 @@ class _SessionSelectionScreenState extends State<SessionSelectionScreen>
     }
 
     final response = await http.get(Uri.parse(input));
+    // Any KIT server works (lt2srv, lt2srv-backup, lt2srv-sakti.isl…): the
+    // session id is read from the page, whatever the server is called.
+    if (response.body.contains('Shortened route not found')) {
+      throw Exception('This link name is not known on the server (yet). '
+          'Check the spelling, or wait until the session has started.');
+    }
     final body = response.body;
 
     // Check for session‑over messages (even on HTTP 500)
@@ -262,13 +271,10 @@ class _SessionSelectionScreenState extends State<SessionSelectionScreen>
       throw Exception('Server returned HTTP ${response.statusCode}');
     }
 
-    final sessionIdRegex = RegExp(r'window\.sessionId\s*=\s*"([^"]+)"');
-    final match = sessionIdRegex.firstMatch(body);
-    if (match == null) {
+    final sessionId = findSessionId(body);
+    if (sessionId == null) {
       throw Exception('Could not find a valid session. The session may have expired.');
     }
-
-    final sessionId = match.group(1)!;
     developer.log('Resolved session ID: $sessionId');
 
     final uri = Uri.parse(input);
