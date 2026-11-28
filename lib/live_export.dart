@@ -353,7 +353,8 @@ Uint8List _zipStored(Map<String, List<int>> files) {
 
 // ── PDF (Noto fonts from assets/fonts: Latin, CJK, Arabic …) ──────────────
 
-Future<List<pw.Font>> _loadFonts() async {
+/// The bundled Noto fonts (also used for the QR code PDF).
+Future<List<pw.Font>> loadPdfFonts() async {
   const files = [
     'NotoSans-Regular.ttf',
     'NotoSansSC-Regular.ttf',
@@ -375,7 +376,7 @@ Future<List<pw.Font>> _loadFonts() async {
 }
 
 Future<Uint8List> toPdf(String title, String meta, DocContent c) async {
-  final fonts = await _loadFonts();
+  final fonts = await loadPdfFonts();
   final base = fonts.isNotEmpty ? fonts.first : pw.Font.helvetica();
   final fallback = fonts.length > 1 ? fonts.sublist(1) : <pw.Font>[];
 

@@ -1,8 +1,9 @@
 // session_qr_dialog.dart
 //
 // Shows the session link as a large QR code, so people in the room can scan
-// it with this app (or any camera app), and lets you share the QR code as an
-// image, share the link as text, or copy it.
+// it with this app (or any camera app), and lets you share the QR code as a
+// PDF in which the QR code and the link can be tapped (an image cannot hold
+// a link), share it as an image, share the link as text, or copy it.
 
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -10,8 +11,12 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
 import 'package:qr/qr.dart';
 import 'package:share_plus/share_plus.dart';
+
+import '../live_export.dart' show loadPdfFonts;
 
 Future<void> showSessionQrDialog(
   BuildContext context, {
@@ -44,6 +49,75 @@ class _SessionQrDialogState extends State<_SessionQrDialog> {
     final image = await boundary.toImage(pixelRatio: 3);
     final data = await image.toByteData(format: ui.ImageByteFormat.png);
     return data?.buffer.asUint8List();
+  }
+
+  /// One page: title, QR code and link – QR code and link open the session
+  /// when tapped (in Files, Books, Acrobat, mail and chat PDF previews …).
+  Future<Uint8List> _qrPdf() async {
+    final fonts = await loadPdfFonts();
+    final base = fonts.isNotEmpty ? fonts.first : pw.Font.helvetica();
+    final fallback = fonts.length > 1 ? fonts.sublist(1) : <pw.Font>[];
+    pw.TextStyle style(double size, {PdfColor? color}) =>
+        pw.TextStyle(font: base, fontFallback: fallback, fontSize: size, color: color);
+
+    final doc = pw.Document(title: widget.title);
+    doc.addPage(pw.Page(
+      pageFormat: PdfPageFormat.a4,
+      margin: const pw.EdgeInsets.all(48),
+      build: (_) => pw.Center(
+        child: pw.Column(
+          mainAxisSize: pw.MainAxisSize.min,
+          children: [
+            pw.Text(widget.title, style: style(22), textAlign: pw.TextAlign.center),
+            pw.SizedBox(height: 24),
+            pw.UrlLink(
+              destination: widget.link,
+              child: pw.BarcodeWidget(
+                barcode: pw.Barcode.qrCode(errorCorrectLevel: pw.BarcodeQRCorrectionLevel.medium),
+                data: widget.link,
+                width: 300,
+                height: 300,
+              ),
+            ),
+            pw.SizedBox(height: 18),
+            pw.UrlLink(
+              destination: widget.link,
+              child: pw.Text(widget.link,
+                  style: style(12, color: PdfColors.blue800).copyWith(decoration: pw.TextDecoration.underline),
+                  textAlign: pw.TextAlign.center),
+            ),
+            pw.SizedBox(height: 10),
+            pw.Text('Scan the code or tap it to open the live session.',
+                style: style(11, color: PdfColors.grey700), textAlign: pw.TextAlign.center),
+          ],
+        ),
+      ),
+    ));
+    return doc.save();
+  }
+
+  /// File name from the title ("2026-11-29 Lecture.pdf").
+  String get _fileBase {
+    final t = widget.title.replaceAll(RegExp(r'[\\/:*?"<>|\r\n\t]+'), ' ').trim();
+    return t.isEmpty ? 'session_qr' : (t.length > 80 ? t.substring(0, 80) : t);
+  }
+
+  Future<void> _sharePdf() async {
+    setState(() => _busy = true);
+    try {
+      final pdf = await _qrPdf();
+      final name = '$_fileBase.pdf';
+      await SharePlus.instance.share(ShareParams(
+        files: [XFile.fromData(pdf, mimeType: 'application/pdf', name: name)],
+        fileNameOverrides: [name],
+        text: '${widget.title}\n${widget.link}',
+        subject: widget.title,
+      ));
+    } catch (e) {
+      _snack('Sharing failed: $e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _shareImage() async {
@@ -145,9 +219,14 @@ class _SessionQrDialogState extends State<_SessionQrDialog> {
           runSpacing: 4,
           children: [
             FilledButton.icon(
-              onPressed: _busy ? null : _shareImage,
+              onPressed: _busy ? null : _sharePdf,
               icon: const Icon(Icons.qr_code_2),
               label: const Text('Share QR'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _busy ? null : _shareImage,
+              icon: const Icon(Icons.image_outlined),
+              label: const Text('Image'),
             ),
             OutlinedButton.icon(
               onPressed: _shareLink,
