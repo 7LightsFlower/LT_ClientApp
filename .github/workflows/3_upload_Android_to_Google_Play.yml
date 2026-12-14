@@ -1,0 +1,110 @@
+name: 3_upload_Android_to_Google_Play
+
+# Builds the signed Android App Bundle (.aab) of Live Translator Viewer
+# (live.translator.viewer) and uploads it to Google Play.
+#
+# Repository secrets (Settings → Secrets and variables → Actions):
+#   ANDROID_KEYSTORE_BASE64    your upload keystore (.jks), base64-encoded
+#   ANDROID_KEYSTORE_PASSWORD  its store password
+#   ANDROID_KEY_ALIAS          the key alias (e.g. upload)
+#   ANDROID_KEY_PASSWORD       the key password
+#   PLAY_SERVICE_ACCOUNT_JSON  JSON key of a Google Cloud service account
+#                              that was invited in Play Console → Users and
+#                              permissions (needed for the upload only)
+#
+# The very first .aab must be uploaded by hand in Play Console (Google does
+# not let the API create the first release). Run this workflow without
+# PLAY_SERVICE_ACCOUNT_JSON, download the .aab from the run's artifacts and
+# upload it in Play Console → Test and release → Internal testing. Every
+# later version can be uploaded by this workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      track:
+        description: "Play track"
+        type: choice
+        options: [internal, alpha, beta, production]
+        default: internal
+      status:
+        description: "Release status (draft while the app was never published)"
+        type: choice
+        options: [draft, completed]
+        default: draft
+
+jobs:
+  google-play:
+    name: 🤖 Android → Google Play (Live Translator Viewer)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      PLAY_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable      # pubspec.lock needs Flutter >= 3.44
+          cache: true
+
+      - run: flutter pub get
+
+      # Keystore + android/key.properties, read by android/app/build.gradle.kts
+      - name: Set up signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then echo "❌ Secret for $v is empty"; exit 1; fi
+          done
+          echo "$KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
+          cat > android/key.properties <<PROPS
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=upload-keystore.jks
+          PROPS
+          sed -i 's/^ *//' android/key.properties
+
+      # versionCode must grow with every upload; versionName (1.0.0) comes
+      # from pubspec.yaml – raise it there for each store release.
+      - name: Set build number
+        run: echo "BUILD_NUMBER=$((GITHUB_RUN_NUMBER + 100))" >> "$GITHUB_ENV"
+
+      - name: Build App Bundle
+        run: flutter build appbundle --release --build-number=$BUILD_NUMBER
+
+      - name: Save AAB as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiveTranslatorViewer-Android-${{ env.BUILD_NUMBER }}
+          path: build/app/outputs/bundle/release/app-release.aab
+          retention-days: 14
+
+      - name: Upload to Google Play
+        if: env.PLAY_JSON != ''
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: live.translator.viewer
+          releaseFiles: build/app/outputs/bundle/release/app-release.aab
+          track: ${{ inputs.track }}
+          status: ${{ inputs.status }}
+
+      - name: No upload
+        if: env.PLAY_JSON == ''
+        run: echo "ℹ️ No PLAY_SERVICE_ACCOUNT_JSON – download the .aab from the artifacts and upload it in Play Console."
+
+      - name: Remove signing files
+        if: always()
+        run: rm -f android/app/upload-keystore.jks android/key.properties

@@ -1,0 +1,155 @@
+name: 2_upload_iOS_to_TestFlight
+
+# Builds the signed iOS app of Live Translator Viewer (live.translator.viewer)
+# and uploads it to App Store Connect → TestFlight. From there you test it and
+# submit the same build for App Store review – no new build needed.
+#
+# Signing is automatic with an App Store Connect API key: Xcode creates or
+# fetches the certificate and profile itself, no Mac needed.
+#
+# Repository secrets (Settings → Secrets and variables → Actions):
+#   APPLE_TEAM_ID   Team ID (developer.apple.com → Membership details)
+#   ASC_KEY_ID      Key ID of the App Store Connect API key (role: App Manager)
+#   ASC_ISSUER_ID   Issuer ID (App Store Connect → Users and Access →
+#                   Integrations → App Store Connect API, above the keys)
+#   ASC_KEY_P8      the whole content of AuthKey_XXXXXXXXXX.p8
+#
+# Before the first run, create the app in App Store Connect (My Apps → + →
+# New App) with the bundle ID live.translator.viewer – the upload needs it.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  testflight:
+    name: 🚀 iOS → TestFlight (Live Translator Viewer)
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    env:
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # The App Store only accepts builds made with a current SDK.
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable      # pubspec.lock needs Flutter >= 3.44
+          cache: true
+
+      # CocoaPods instead of Swift Package Manager (Podfile is set up for it)
+      - name: Disable Swift Package Manager
+        run: flutter config --no-enable-swift-package-manager
+
+      - run: flutter pub get
+
+      - name: Check secrets
+        run: |
+          for v in APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID; do
+            if [ -z "${!v}" ]; then echo "❌ Secret $v is empty"; exit 1; fi
+          done
+
+      - name: Save App Store Connect API key
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          if [ -z "$ASC_KEY_P8" ]; then echo "❌ Secret ASC_KEY_P8 is empty"; exit 1; fi
+          mkdir -p "$HOME/private_keys"
+          printf '%s\n' "$ASC_KEY_P8" > "$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          echo "ASC_KEY_PATH=$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8" >> "$GITHUB_ENV"
+
+      # The build number must grow with every upload. The version (1.0.0)
+      # comes from pubspec.yaml – raise it there for each App Store release.
+      - name: Set build number
+        run: echo "BUILD_NUMBER=$((GITHUB_RUN_NUMBER + 100))" >> "$GITHUB_ENV"
+
+      - name: Flutter iOS config
+        run: flutter build ios --release --config-only --no-codesign --build-number=$BUILD_NUMBER
+
+      - name: Install CocoaPods
+        working-directory: ios
+        run: |
+          for i in 1 2 3; do
+            pod install --repo-update && break
+            echo "Retry in 10s..."; sleep 10
+          done
+
+      - name: Archive (signed)
+        run: |
+          xcodebuild \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            archive
+
+      - name: Export signed IPA
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>destination</key>
+            <string>export</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>uploadSymbols</key>
+            <true/>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
+          </dict>
+          </plist>
+          PLIST
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+          ls -la "$RUNNER_TEMP/export"
+
+      # The IPA is kept as an artifact even if the upload below fails.
+      - name: Save IPA as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiveTranslatorViewer-iOS-${{ env.BUILD_NUMBER }}
+          path: ${{ runner.temp }}/export/*.ipa
+          retention-days: 14
+
+      # altool finds the key in ~/private_keys/AuthKey_<KEY_ID>.p8 itself
+      # and prints a clear error if something is wrong in App Store Connect.
+      - name: Upload to TestFlight
+        run: |
+          IPA=$(ls "$RUNNER_TEMP"/export/*.ipa | head -1)
+          xcrun altool --upload-app --type ios --file "$IPA" \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" \
+            --output-format normal
+          echo "✅ Build $BUILD_NUMBER uploaded. It appears in TestFlight after processing (5–30 min)."
+
+      - name: Remove API key
+        if: always()
+        run: rm -rf "$HOME/private_keys"
