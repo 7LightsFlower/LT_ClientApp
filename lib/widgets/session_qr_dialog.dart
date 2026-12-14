@@ -3,13 +3,11 @@
 // Shows the session link as a large QR code, so people in the room can scan
 // it with this app (or any camera app), and lets you share the QR code as a
 // PDF in which the QR code and the link can be tapped (an image cannot hold
-// a link), share it as an image, share the link as text, or copy it.
+// a link), share the link as text, or copy it.
 
 import 'dart:typed_data';
-import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
@@ -39,17 +37,7 @@ class _SessionQrDialog extends StatefulWidget {
 }
 
 class _SessionQrDialogState extends State<_SessionQrDialog> {
-  final GlobalKey _qrKey = GlobalKey();
   bool _busy = false;
-
-  /// The QR code (white card with title) as PNG bytes.
-  Future<Uint8List?> _qrPng() async {
-    final boundary = _qrKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
-    if (boundary == null) return null;
-    final image = await boundary.toImage(pixelRatio: 3);
-    final data = await image.toByteData(format: ui.ImageByteFormat.png);
-    return data?.buffer.asUint8List();
-  }
 
   /// One page: title, QR code and link – QR code and link open the session
   /// when tapped (in Files, Books, Acrobat, mail and chat PDF previews …).
@@ -120,24 +108,6 @@ class _SessionQrDialogState extends State<_SessionQrDialog> {
     }
   }
 
-  Future<void> _shareImage() async {
-    setState(() => _busy = true);
-    try {
-      final png = await _qrPng();
-      if (png == null) return;
-      await SharePlus.instance.share(ShareParams(
-        files: [XFile.fromData(png, mimeType: 'image/png', name: 'session_qr.png')],
-        fileNameOverrides: const ['session_qr.png'],
-        text: '${widget.title}\n${widget.link}',
-        subject: widget.title,
-      ));
-    } catch (e) {
-      _snack('Sharing failed: $e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
   Future<void> _shareLink() async {
     try {
       await SharePlus.instance.share(ShareParams(
@@ -174,7 +144,6 @@ class _SessionQrDialogState extends State<_SessionQrDialog> {
           children: [
             // Always black on white – also in dark mode – so it scans well.
             RepaintBoundary(
-              key: _qrKey,
               child: Container(
                 color: Colors.white,
                 padding: const EdgeInsets.all(16),
@@ -222,11 +191,6 @@ class _SessionQrDialogState extends State<_SessionQrDialog> {
               onPressed: _busy ? null : _sharePdf,
               icon: const Icon(Icons.qr_code_2),
               label: const Text('Share QR'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _busy ? null : _shareImage,
-              icon: const Icon(Icons.image_outlined),
-              label: const Text('Image'),
             ),
             OutlinedButton.icon(
               onPressed: _shareLink,
