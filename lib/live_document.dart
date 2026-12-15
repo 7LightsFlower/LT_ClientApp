@@ -29,7 +29,12 @@ class LiveItem {
     this.messageId,
     this.end,
     this.messageIds = const {},
+    this.wordIds = const {},
   });
+
+  /// Source word ids of the segment (asr: word_id, mt: sourceTokens) – lets a
+  /// speaker diarization message (refined_sentence_cluster) find its text.
+  final Set<int> wordIds;
 
   /// End time (seconds), if KIT sent one.
   final double? end;
@@ -57,7 +62,41 @@ class LiveItem {
 
   /// Still being recognised; shown greyed, left out of exports.
   final bool unstable;
-  final String? speaker;
+
+  /// Speaker id ("Alice", "Anonymous-2"); diarization may change it later.
+  String? speaker;
+}
+
+// ── Speakers (speaker diarization) ─────────────────────────────────────────
+// Same rules as KIT's page (get_spk / updateSpeakerTagsForSection):
+//  • the id is the last part of "speakerName" ("<session>:asr:…:Alice");
+//    "unk-3" becomes "Anonymous-3", shown as "Unknown";
+//  • a "refined_sentence_cluster" message moves a sentence to its final
+//    speaker, found by word ids (asr: word_id, translations: sourceTokens);
+//  • a speaker label is shown where the speaker changes and at the start of
+//    every chapter.
+
+/// Speaker id from KIT's "speakerName", or null.
+String? speakerIdFrom(Object? speakerName) {
+  if (speakerName is! String || speakerName.trim().isEmpty) return null;
+  var spk = speakerName.split(':').last.trim();
+  if (spk.isEmpty) return null;
+  if (spk.startsWith('unk-')) spk = 'Anonymous-${spk.split('-')[1]}';
+  return spk;
+}
+
+/// How a speaker id is shown.
+String speakerDisplayName(String id) => id.startsWith('Anonymous-') ? 'Unknown' : id;
+
+/// Word ids from a message field (a list, or a string like "[0, 1, 2]").
+Set<int> wordIdsFrom(Object? v) {
+  if (v is List) {
+    return {for (final x in v) if (x is num) x.toInt() else if (int.tryParse('$x') != null) int.parse('$x')};
+  }
+  if (v is String) {
+    return {for (final m in RegExp(r'-?\d+').allMatches(v)) int.parse(m.group(0)!)};
+  }
+  return const {};
 }
 
 /// One received segment inside a paragraph (for highlighting what is
@@ -118,6 +157,7 @@ class LiveDocument {
 
   void clear() {
     _items.clear();
+    _speakerFixes.clear();
     _music.clear();
     _shown.clear();
     _shownRank.clear();
@@ -141,6 +181,7 @@ class LiveDocument {
     double? end,
     String? sender,
     int? messageId,
+    Set<int> wordIds = const {},
   }) {
     final lane = _items.putIfAbsent(language, () => {});
     final previous = lane[key];
@@ -151,7 +192,8 @@ class LiveDocument {
       kind: kind,
       text: text,
       unstable: unstable,
-      speaker: speaker,
+      speaker: _assignedSpeaker(sender, wordIds) ?? speaker,
+      wordIds: wordIds,
       sender: sender,
       messageId: messageId,
       messageIds: ids,
@@ -165,6 +207,43 @@ class LiveDocument {
       if (_firstStart == null || start < _firstStart!) _firstStart = start;
       if (_lastEnd == null || e > _lastEnd!) _lastEnd = e;
     }
+  }
+
+  // Speaker diarization results, kept so text that arrives (or is replaced)
+  // later still gets its final speaker.
+  final List<({String sender, Set<int> wordIds, String speaker})> _speakerFixes = [];
+
+  /// Same stream for a speaker fix. All ASR streams (asr:0, asr:speaker…)
+  /// count as one: they share the word ids, like the one window on KIT's page.
+  static bool _sameStream(String? a, String b) =>
+      a == b || (a != null && a.startsWith('asr') && b.startsWith('asr'));
+
+  String? _assignedSpeaker(String? sender, Set<int> wordIds) {
+    if (sender == null || wordIds.isEmpty) return null;
+    for (final f in _speakerFixes.reversed) {
+      if (_sameStream(sender, f.sender) && f.wordIds.any(wordIds.contains)) return f.speaker;
+    }
+    return null;
+  }
+
+  /// A refined_sentence_cluster message of [sender]: the segments of that
+  /// stream containing any of [wordIds] belong to [speaker].
+  void assignSpeaker(String sender, Set<int> wordIds, String speaker) {
+    if (wordIds.isEmpty) return;
+    _speakerFixes.add((sender: sender, wordIds: wordIds, speaker: speaker));
+    var changed = false;
+    for (final lane in _items.values) {
+      for (final it in lane.values) {
+        if (it.kind == 'text' &&
+            _sameStream(it.sender, sender) &&
+            it.speaker != speaker &&
+            it.wordIds.any(wordIds.contains)) {
+          it.speaker = speaker;
+          changed = true;
+        }
+      }
+    }
+    if (changed) revision++;
   }
 
   /// Removes one item (KIT's "action": "remove", or a finished unstable tail).
@@ -330,6 +409,7 @@ class LiveDocument {
       if (kind == 'heading') {
         flush();
         blocks.add(DocBlock('heading', text));
+        speaker = ''; // every chapter starts with its speaker's label
         continue;
       }
       if (kind == 'music') {
@@ -341,6 +421,7 @@ class LiveDocument {
       if (kind != 'text') {
         // chapterBreak and other markers without text to show
         flush();
+        if (kind == 'chapterBreak') speaker = '';
         continue;
       }
 
@@ -348,7 +429,7 @@ class LiveDocument {
       if (name.isNotEmpty && name != speaker) {
         flush();
         speaker = name;
-        blocks.add(DocBlock('speaker', name));
+        blocks.add(DocBlock('speaker', speakerDisplayName(name)));
       }
       // Unstable text only at the very end of a paragraph; a stable segment
       // after it means it was replaced – drop what was pending.

@@ -43,7 +43,7 @@ class LiveTranscriptScreen extends StatefulWidget {
   State<LiveTranscriptScreen> createState() => _LiveTranscriptScreenState();
 }
 
-class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
+class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> with WidgetsBindingObserver {
   String? _selectedLanguage;
   final Set<String> _availableLanguages = {};
   final Map<String, TranscriptMessage> _messagesMap = {};
@@ -256,6 +256,7 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
         : Uri.parse(widget.resolvedUrl).origin;
     debugPrint('🏠 Base URL: $_baseUrl');
 
+    WidgetsBinding.instance.addObserver(this);
     _initSession();
     _setupAudioListeners();
     // The banner's running time ("Silence 1:23") ticks every second.
@@ -1145,12 +1146,8 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
   }
 
   /// Speaker name, if KIT sends one ("speakerName": "…:Alice" or "Alice").
-  static String? _speakerOf(Map<String, dynamic> json) {
-    final raw = json['speakerName'] ?? json['speaker_name'];
-    if (raw is! String || raw.trim().isEmpty) return null;
-    final name = raw.split(':').last.trim();
-    return name.isEmpty ? null : name;
-  }
+  static String? _speakerOf(Map<String, dynamic> json) =>
+      speakerIdFrom(json['speakerName'] ?? json['speaker_name']);
 
   /// Language of a structure stream: "textstructurer:0_de" → German,
   /// "…_mult57" (the multilingual one) → the original transcript's language.
@@ -1345,6 +1342,13 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
     }
   }
 
+  /// Back in the foreground: the phone may have missed messages while it was
+  /// locked (iOS pauses the stream). Catch up on the mic state and text.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _isConnected) _loadAsrHistory();
+  }
+
   /// Joining while the mic is muted or nobody speaks: the stream sends
   /// nothing then, so read the ASR's history (like KIT's page does on load).
   /// It holds the START / PAUSE / START_AUDIO / speech & music signals the
@@ -1380,10 +1384,15 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
     if (asr.isEmpty) asr.add('asr:0');
     debugPrint('🎙️ ASR streams for the mic state: $asr');
     for (final s in asr) {
-      if (_senderIds.containsKey(s) || _historyLoading.contains(s)) continue;
+      if (_historyLoading.contains(s)) continue;
+      // Known stream (reconnect / back from background): only what was
+      // missed meanwhile – e.g. a PAUSE while the phone was locked. The
+      // stream itself sends nothing while the mic is muted, so without
+      // this the app would never learn about it.
+      final from = (_senderIds[s] ?? -1) + 1;
       _historyLoading.add(s);
       try {
-        await _fetchSkipped(s, 0, 1 << 30);
+        await _fetchSkipped(s, from, 1 << 30);
       } finally {
         _historyLoading.remove(s);
       }
@@ -1411,6 +1420,20 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
       _sessionEnded = true;
     }
 
+    // Mic state (START_AUDIO / PAUSE / speech & music signals): banner only.
+    // Applied before anything else, like KIT's page: a PAUSE must show at
+    // once, not after a history download.
+    final isAudioState = _audioState.apply(json, fromHistory: skipped);
+    if (isAudioState) {
+      final kind = _audioState.banner?.kind;
+      if (mounted) setState(() => _lastBannerKind = kind);
+      // PAUSE / START_AUDIO carry nothing else – and must not start the
+      // history download of a stream seen for the first time (the raw asr:0
+      // behind speaker diarization would replay its whole history).
+      final control = json['controll'];
+      if (control == 'PAUSE' || control == 'START_AUDIO') return;
+    }
+
     // A gap in a text stream's message ids: fetch what was skipped first.
     final messageId = _toInt(json['message_id']);
     if (!skipped && messageId != null && _historyLoading.contains(sender)) {
@@ -1426,12 +1449,7 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
       }
     }
 
-    // Mic state (START_AUDIO / PAUSE / speech & music signals): banner only.
-    if (_audioState.apply(json, fromHistory: skipped)) {
-      final kind = _audioState.banner?.kind;
-      if (mounted) setState(() => _lastBannerKind = kind);
-      if (json['seq'] == null && json['text'] == null) return;
-    }
+    if (isAudioState && json['seq'] == null && json['text'] == null) return;
 
     // Headings, paragraph breaks, summaries, notes → the document view.
     if (RegExp(r'^(textstructurer|summar|notes)').hasMatch(sender)) {
@@ -1581,8 +1599,19 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
     // ============================================================
     // NON-TTS MESSAGE
     // ============================================================
-    // Sentence regrouping for speakers / summaries – KIT's page never shows it.
-    if (json.containsKey('refined_sentence_cluster')) return;
+    // Speaker diarization: a sentence's final speaker. Applied to the stream
+    // that sent it (asr by word_id, translations by sourceTokens). The "spk"
+    // translation streams only feed the summarizer – ignored, like KIT's page.
+    if (json.containsKey('refined_sentence_cluster')) {
+      if (sender.startsWith('asr') || (sender.startsWith('mt') && !sender.contains('spk'))) {
+        final spk = speakerIdFrom(json['refined_sentence_cluster']?.toString());
+        if (spk != null) {
+          _doc.assignSpeaker(sender, wordIdsFrom(json['sentence_word_id']), spk);
+          if (mounted) setState(() {});
+        }
+      }
+      return;
+    }
 
     String transcriptText = (json['text'] ?? json['seq'] ?? '').toString().trim();
     // Music: the ASR sends "♪" as text. Like KIT's page, it is shown as the
@@ -1649,6 +1678,7 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
       text: transcriptText,
       unstable: isUnstable,
       speaker: _speakerOf(json),
+      wordIds: wordIdsFrom(sender.startsWith('asr') ? json['word_id'] : json['sourceTokens']),
       sender: sender,
       messageId: _toInt(json['message_id']),
     );
@@ -1732,6 +1762,7 @@ class _LiveTranscriptScreenState extends State<LiveTranscriptScreen> {
     _audioPlayer.dispose();
     _ttsCompleteSub?.cancel();
     _bannerTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     _ttsPlayer.dispose();
     _scrollController.dispose();
     _httpClient.close();
